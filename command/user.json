@@ -1,0 +1,113 @@
+const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
+const axios = require('axios');
+const fs = require('fs');
+const cron = require('node-cron');
+require('dotenv').config();
+
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const DATA_FILE = './users.json';
+const LEADERBOARD_CHANNEL_ID = 'ID_CHANNEL_BAN_MUON_GUI_LEADERBOARD'; // Thay bằng ID kênh Discord của bạn
+
+// Hàm đọc và ghi file JSON
+const readData = () => JSON.parse(fs.readFileSync(DATA_FILE, 'utf8') || '{}');
+const writeData = (data) => fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+
+// Hàm lấy ELO từ Chess.com công khai
+async function getChessElo(username) {
+    try {
+        // Chess.com yêu cầu User-Agent hợp lệ trong Header
+        const response = await axios.get(`https://api.chess.com/pub/player/${username}/stats`, {
+            headers: { 'User-Agent': 'DiscordChessBot/1.0 (contact: your-email@example.com)' }
+        });
+        
+        // Lấy ELO của thể loại Rapid (Cờ nhanh), bạn có thể đổi thành chess_blitz hoặc chess_bullet
+        const rapidElo = response.data.chess_rapid?.last?.rating || 'Chưa có';
+        return rapidElo;
+    } catch (error) {
+        console.error(`Không tìm thấy user ${username} trên Chess.com`);
+        return null;
+    }
+}
+
+// Hàm cập nhật và gửi Leaderboard lên Server
+async function updateLeaderboard() {
+    const users = readData();
+    const leaderboardData = [];
+
+    for (const [discordId, chessUsername] of Object.entries(users)) {
+        const elo = await getChessElo(chessUsername);
+        if (elo && elo !== 'Chưa có') {
+            leaderboardData.push({ discordId, chessUsername, elo });
+        }
+    }
+
+    // Sắp xếp giảm dần theo ELO
+    leaderboardData.sort((a, b) => b.elo - a.elo);
+
+    // Tạo giao diện Embed đẹp mắt cho Discord
+    const embed = new EmbedBuilder()
+        .setTitle('🏆 BẢNG XẾP HẠNG ELO CHESS.COM 🏆')
+        .setColor('#769656') // Màu xanh thương hiệu Chess.com
+        .setTimestamp()
+        .setFooter({ text: 'Tự động cập nhật mỗi 24 giờ' });
+
+    let description = '';
+    if (leaderboardData.length === 0) {
+        description = 'Chưa có kỳ thủ nào đăng ký!';
+    } else {
+        leaderboardData.forEach((user, index) => {
+            const medal = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : `${index + 1}.`;
+            description += `${medal} <@${user.discordId}> (${user.chessUsername}) - **${user.elo} ELO**\n`;
+        });
+    }
+
+    embed.setDescription(description);
+
+    try {
+        const channel = await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
+        if (channel) {
+            await channel.send({ embeds: [embed] });
+            console.log('Đã cập nhật Leaderboard thành công!');
+        }
+    } catch (err) {
+        console.error('Lỗi khi gửi tin nhắn lên kênh:', err);
+    }
+}
+
+// Lắng nghe tương tác Slash Command
+client.on('interactionCreate', async interaction => {
+    if (!interaction.isChatInputCommand()) return;
+
+    const { commandName, options, user } = interaction;
+
+    if (commandName === 'dangky') {
+        const chessUsername = options.getString('username');
+        await interaction.deferReply({ ephemeral: true });
+
+        // Kiểm tra xem username có tồn tại trên Chess.com thật không
+        const elo = await getChessElo(chessUsername);
+        if (elo === null) {
+            return interaction.editReply({ content: `❌ Không tìm thấy tài khoản Chess.com nào tên là \`${chessUsername}\`. Bạn hãy check lại xem gõ đúng chưa nhé!` });
+        }
+
+        // Lưu vào file JSON
+        const users = readData();
+        users[user.id] = chessUsername;
+        writeData(users);
+
+        await interaction.editReply({ content: `✅ Đăng ký thành công tài khoản Chess.com: \`${chessUsername}\` (ELO Hiện tại: ${elo})!` });
+    }
+});
+
+client.once('ready', () => {
+    console.log(`Bot đã sẵn sàng với tên: ${client.user.tag}`);
+
+    // Hẹn giờ chạy tự động: Cứ mỗi 24 tiếng (Vào lúc 00:00 mỗi ngày)
+    // Cấu trúc cron: Phút | Giờ | Ngày | Tháng | Thứ
+    cron.schedule('0 0 * * *', () => {
+        console.log('Bắt đầu quét cập nhật Leaderboard tự động...');
+        updateLeaderboard();
+    });
+});
+
+client.login(process.env.DISCORD_TOKEN);
